@@ -1,5 +1,7 @@
+import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, ClassVar
 
 import pyodbc
@@ -42,6 +44,21 @@ def custom_openapi():
 app.openapi = custom_openapi
 
 
+def _validate_lookup_strings(
+    lookups: list[str],
+    part_count: int,
+    lookup_format: str,
+) -> list[str]:
+    for lookup in lookups:
+        parts = [part.strip() for part in lookup.split("|")]
+        if len(parts) != part_count or any(not part for part in parts):
+            raise ValueError(
+                f"each lookup must contain {part_count} non-empty values "
+                f"({lookup_format}) separated by '|'."
+            )
+    return lookups
+
+
 class LookupBatchRequest(BaseModel):
     lookups: list[str] = Field(min_length=1, max_length=700)
     lookup_part_count: ClassVar[int]
@@ -50,19 +67,18 @@ class LookupBatchRequest(BaseModel):
     @field_validator("lookups")
     @classmethod
     def validate_lookups(cls, lookups: list[str]) -> list[str]:
-        for lookup in lookups:
-            parts = [part.strip() for part in lookup.split("|")]
-            if len(parts) != cls.lookup_part_count or any(not part for part in parts):
-                raise ValueError(
-                    f"each lookup must contain {cls.lookup_part_count} non-empty values "
-                    f"({cls.lookup_format}) separated by '|'."
-                )
-        return lookups
+        return _validate_lookup_strings(
+            lookups, cls.lookup_part_count, cls.lookup_format
+        )
 
 
 class PatientLookupRequest(LookupBatchRequest):
     lookup_part_count: ClassVar[int] = 3
     lookup_format: ClassVar[str] = "FacilityCode, PID, and VisitNumber"
+
+
+class PatientSinceRequest(BaseModel):
+    since: datetime
 
 
 class ItemLookupRequest(LookupBatchRequest):
@@ -72,24 +88,141 @@ class ItemLookupRequest(LookupBatchRequest):
 
 def _fetch_lookup_table(
     table_name: str,
-    params: LookupBatchRequest,
+    lookups: list[str],
     columns: tuple[str, ...],
     conn: pyodbc.Connection,
+    json_array_columns: tuple[str, ...] = (),
+    select_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    lookups = [
+    parsed_lookups = [
         tuple(part.strip() for part in lookup.split("|"))
-        for lookup in params.lookups
+        for lookup in lookups
     ]
     predicates = [
         "(" + " AND ".join(f"[{column}] = ?" for column in columns) + ")"
-        for _ in lookups
+        for _ in parsed_lookups
     ]
-    values = [value for lookup in lookups for value in lookup]
+    values = [value for lookup in parsed_lookups for value in lookup]
+    selection = (
+        "*"
+        if select_columns is None
+        else ", ".join(
+            f"[{source}] AS [{alias}]" if source != alias else f"[{source}]"
+            for source, alias in select_columns
+        )
+    )
     cur = conn.execute(
-        f"SELECT * FROM [dbo].[{table_name}] WHERE " + " OR ".join(predicates),
+        f"SELECT {selection} FROM [dbo].[{table_name}] WHERE "
+        + " OR ".join(predicates),
         *values,
     )
-    return {"rows": rows_to_json(cur)}
+    result_columns = {description[0] for description in cur.description}
+    missing_columns = set(json_array_columns) - result_columns
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise HTTPException(
+            status_code=502,
+            detail=f"SQL endpoint did not return expected JSON column(s): {missing}",
+        )
+
+    rows = rows_to_json(cur)
+    for row_number, row in enumerate(rows, start=1):
+        for column in json_array_columns:
+            value = row[column]
+            if value is None:
+                continue
+            try:
+                decoded = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"database column {table_name}.{column} contains invalid JSON "
+                        f"at result row {row_number}, character {exc.pos}: {exc.msg}"
+                    ),
+                ) from exc
+            except TypeError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"database column {table_name}.{column} did not return "
+                        f"JSON text at result row {row_number}"
+                    ),
+                ) from exc
+            if not isinstance(decoded, list):
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"database column {table_name}.{column} must contain "
+                        f"a JSON array at result row {row_number}"
+                    ),
+                )
+            row[column] = decoded
+    return {"rows": rows}
+
+
+def _fetch_keyed_rows(
+    table_name: str,
+    keys: list[tuple[Any, ...]],
+    key_columns: tuple[str, ...],
+    selected_columns: tuple[str, ...],
+    conn: pyodbc.Connection,
+    result_label: str,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    selection = ", ".join(f"[{column}]" for column in selected_columns)
+    for offset in range(0, len(keys), 1000):
+        batch = keys[offset : offset + 1000]
+        predicates = [
+            "(" + " AND ".join(f"[{column}] = ?" for column in key_columns) + ")"
+            for _ in batch
+        ]
+        values = [value for key in batch for value in key]
+        cur = conn.execute(
+            f"SELECT {selection} FROM [dbo].[{table_name}] WHERE "
+            + " OR ".join(predicates),
+            *values,
+        )
+        result_columns = {description[0] for description in cur.description}
+        missing_columns = set(key_columns) - result_columns
+        if missing_columns:
+            missing = ", ".join(sorted(missing_columns))
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"{result_label} query did not return required key "
+                    f"column(s): {missing}"
+                ),
+            )
+        rows.extend(rows_to_json(cur))
+    return rows
+
+
+def _fetch_bill_details(
+    bill_keys: list[tuple[Any, Any]],
+    conn: pyodbc.Connection,
+) -> list[dict[str, Any]]:
+    return _fetch_keyed_rows(
+        "patient_billdetail",
+        bill_keys,
+        ("FacilityCode", "BillHeaderID"),
+        (
+            "FacilityCode",
+            "BillHeaderID",
+            "ItemID",
+            "ItemCode",
+            "ItemDesc",
+            "Quantity",
+            "ReturnQuantity",
+            "UnitPrice",
+            "Amount",
+            "OrderDate",
+            "OrderedDocRegNum",
+            "OrderedDoctorName",
+        ),
+        conn,
+        "Bill detail",
+    )
 
 
 @app.get("/")
@@ -98,15 +231,11 @@ def root():
         "/healthz",
         "/readyz",
         "/patient",
-        "/patient-admission",
-        "/patient-diagnosis",
-        "/patient-billheader",
-        "/patient-billdetail",
-        "/patient-progressnotes",
-        "/patient-progressnotes-freetext"
+        "/patient/registered-since",
+        "/patient-bill-info",
     ]
     if settings.ENABLE_DEV_ENDPOINTS:
-        endpoints.extend(["/tables", "/queries", "/query"])
+        endpoints.extend(["/tables", "/queries", "/queries/{name}", "/query"])
     return {
         "name": settings.APP_NAME,
         "endpoints": endpoints,
@@ -145,72 +274,180 @@ def get_patient(
     params: PatientLookupRequest,
     conn: pyodbc.Connection = Depends(get_db),
 ):
-    return _fetch_lookup_table(
-        "patient", params, ("FacilityCode", "PID", "VisitNumber"), conn
-    )
-
-
-@app.post("/patient-admission")
-def get_patient_admission(
-    params: PatientLookupRequest,
-    conn: pyodbc.Connection = Depends(get_db),
-):
-    return _fetch_lookup_table(
-        "patient_admission", params, ("FacilityCode", "PID", "VisitNumber"), conn
-    )
-
-
-@app.post("/patient-diagnosis")
-def get_patient_diagnosis(
-    params: PatientLookupRequest,
-    conn: pyodbc.Connection = Depends(get_db),
-):
-    return _fetch_lookup_table(
-        "patient_diagnosis", params, ("FacilityCode", "PID", "VisitNumber"), conn
-    )
-
-
-@app.post("/patient-billheader")
-def get_patient_billheader(
-    params: PatientLookupRequest,
-    conn: pyodbc.Connection = Depends(get_db),
-):
-    return _fetch_lookup_table(
-        "patient_billheader", params, ("FacilityCode", "PID", "VisitNumber"), conn
-    )
-
-
-@app.post("/patient-billdetail")
-def get_patient_billdetail(
-    params: ItemLookupRequest,
-    conn: pyodbc.Connection = Depends(get_db),
-):
-    return _fetch_lookup_table(
-        "patient_billdetail", params, ("FacilityCode", "BillHeaderID"), conn
-    )
-
-
-@app.post("/patient-progressnotes")
-def get_patient_progressnotes(
-    params: PatientLookupRequest,
-    conn: pyodbc.Connection = Depends(get_db),
-):
-    return _fetch_lookup_table(
-        "patient_progressnotes", params, ("FacilityCode", "PID", "VisitNumber"), conn
-    )
-
-
-@app.post("/patient-progressnotes-freetext")
-def get_patient_progressnotes_freetext(
-    params: ItemLookupRequest,
-    conn: pyodbc.Connection = Depends(get_db),
-):
-    return _fetch_lookup_table(
-        "patient_progressnotes_freetext",
-        params,
-        ("FacilityCode", "ProgressNoteID"),
+    patients = _fetch_lookup_table(
+        "patient_viz_info",
+        params.lookups,
+        ("FacilityCode", "PID", "VisitNumber"),
         conn,
+    )["rows"]
+    if not patients:
+        return {"rows": []}
+
+    lookup_columns = ("FacilityCode", "PID", "VisitNumber")
+    diagnosis_rows = _fetch_lookup_table(
+        "patient_diagnosis",
+        params.lookups,
+        lookup_columns,
+        conn,
+        ("PrimaryICD", "OtherICD", "Procedure"),
+        select_columns=(
+            ("FacilityCode", "FacilityCode"),
+            ("PID", "PID"),
+            ("VisitNumber", "VisitNumber"),
+            ("PrimaryICD", "PrimaryICD"),
+            ("OtherICD", "OtherICD"),
+            ("Procedure", "Procedure"),
+        ),
+    )["rows"]
+    diagnoses_by_patient = {
+        (row["FacilityCode"], row["PID"], row["VisitNumber"]): row
+        for row in diagnosis_rows
+    }
+
+    progress_note_rows = _fetch_lookup_table(
+        "patient_progressnotes",
+        params.lookups,
+        lookup_columns,
+        conn,
+        select_columns=(
+            ("FacilityCode", "FacilityCode"),
+            ("PID", "PID"),
+            ("VisitNumber", "VisitNumber"),
+            ("ProgressNoteID", "ProgressNoteID"),
+            ("NoteType", "NoteType"),
+        ),
+    )["rows"]
+    note_keys = list(
+        dict.fromkeys(
+            (row["FacilityCode"], row["ProgressNoteID"])
+            for row in progress_note_rows
+            if row["FacilityCode"] is not None
+            and row["ProgressNoteID"] is not None
+        )
     )
+    free_text_rows = _fetch_keyed_rows(
+        "patient_progressnotes_freetext",
+        note_keys,
+        ("FacilityCode", "ProgressNoteID"),
+        (
+            "FacilityCode",
+            "ProgressNoteID",
+            "ProgressNoteDateTime",
+            "DoctorName",
+            "ProgressNoteDesc",
+        ),
+        conn,
+        "Progress-note free-text",
+    )
+    free_text_by_note = {
+        (row["FacilityCode"], row["ProgressNoteID"]): row
+        for row in free_text_rows
+    }
+
+    notes_by_patient: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
+    for note in progress_note_rows:
+        patient_key = (
+            note["FacilityCode"],
+            note["PID"],
+            note["VisitNumber"],
+        )
+        free_text = free_text_by_note.get(
+            (note["FacilityCode"], note["ProgressNoteID"]),
+            {},
+        )
+        notes_by_patient.setdefault(patient_key, []).append(
+            {
+                "ProgressNoteID": note["ProgressNoteID"],
+                "NoteType": note["NoteType"],
+                "ProgressNoteDateTime": free_text.get("ProgressNoteDateTime"),
+                "DoctorName": free_text.get("DoctorName"),
+                "ProgressNoteDesc": free_text.get("ProgressNoteDesc"),
+            }
+        )
+
+    array_columns = ("PrimaryICD", "OtherICD", "Procedure", "ProgressNotes")
+    for patient in patients:
+        patient_key = tuple(patient[column] for column in lookup_columns)
+        diagnosis = diagnoses_by_patient.get(patient_key, {})
+        for column in array_columns:
+            patient.pop(column, None)
+        patient["PrimaryICD"] = diagnosis.get("PrimaryICD") or []
+        patient["OtherICD"] = diagnosis.get("OtherICD") or []
+        patient["Procedure"] = diagnosis.get("Procedure") or []
+        patient["ProgressNotes"] = notes_by_patient.get(patient_key, [])
+
+    return {"rows": patients}
+
+
+@app.post("/patient/registered-since")
+def get_patients_registered_since(
+    params: PatientSinceRequest,
+    conn: pyodbc.Connection = Depends(get_db),
+):
+    cur = conn.execute(
+        "SELECT [FacilityCode], [PID], [VisitNumber] "
+        "FROM [dbo].[patient_viz_info] WHERE [RegDate] >= ?",
+        params.since,
+    )
+    return {"rows": rows_to_json(cur)}
+
+
+@app.post("/patient-bill-info")
+def get_patient_bill_info(
+    params: PatientLookupRequest,
+    conn: pyodbc.Connection = Depends(get_db),
+):
+    headers = _fetch_lookup_table(
+        "patient_billheader",
+        params.lookups,
+        ("FacilityCode", "PID", "VisitNumber"),
+        conn,
+        select_columns=(
+            ("FacilityCode", "FacilityCode"),
+            ("PID", "PID"),
+            ("VisitNumber", "VisitNumber"),
+            ("ID", "BillHeaderID"),
+            ("BillDateTime", "BillDateTime"),
+            ("BillTotalAmount", "BillTotalAmount"),
+            ("IsFinalBill", "IsFinalBill"),
+        ),
+    )["rows"]
+    if not headers:
+        return {"rows": []}
+
+    missing_columns = {"FacilityCode", "BillHeaderID"} - headers[0].keys()
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise HTTPException(
+            status_code=502,
+            detail=f"Bill header query did not return required key column(s): {missing}",
+        )
+
+    bill_keys = list(
+        dict.fromkeys(
+            (header["FacilityCode"], header["BillHeaderID"])
+            for header in headers
+            if header["FacilityCode"] is not None
+            and header["BillHeaderID"] is not None
+        )
+    )
+    detail_rows = _fetch_bill_details(bill_keys, conn)
+
+    details_by_bill: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    for detail in detail_rows:
+        key = (detail["FacilityCode"], detail["BillHeaderID"])
+        item = {
+            column: value
+            for column, value in detail.items()
+            if column not in {"FacilityCode", "BillHeaderID"}
+        }
+        details_by_bill.setdefault(key, []).append(item)
+
+    for header in headers:
+        key = (header["FacilityCode"], header["BillHeaderID"])
+        header["BillDetails"] = details_by_bill.get(key, [])
+
+    return {"rows": headers}
 
 
 class QueryRequest(BaseModel):
