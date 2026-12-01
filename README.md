@@ -70,26 +70,44 @@ Open http://localhost:8000/docs for the interactive Swagger UI.
 
 ---
 
-## Endpoints
+## API Reference
 
-### Production Endpoints (Always Active)
+The local base URL is `http://localhost:8000`. In Azure, use the API URL
+published through APIM. The production API requires the authentication
+configured for the environment. Requests with JSON bodies should include
+`Content-Type: application/json`.
 
-| Method | Path                             | Parameters                                | Purpose |
-|--------|----------------------------------|-------------------------------------------|---------|
-| `GET`  | `/`                              | —                                         | Service info & active endpoint list |
-| `GET`  | `/healthz`                       | —                                         | Liveness probe (no data access) |
-| `GET`  | `/readyz`                        | —                                         | Readiness probe (Managed Identity auth + `SELECT 1`) |
-| `POST` | `/patient`                       | `lookups`: `FacilityCode|PID|VisitNumber` | Query `dbo.patient` |
-| `POST` | `/patient-admission`             | Same patient lookup format                | Query `dbo.patient_admission` |
-| `POST` | `/patient-diagnosis`             | Same patient lookup format                | Query `dbo.patient_diagnosis` |
-| `POST` | `/patient-billheader`            | Same patient lookup format                | Query `dbo.patient_billheader` |
-| `POST` | `/patient-billdetail`             | `lookups`: `FacilityCode|BillHeaderID`    | Query `dbo.patient_billdetail` |
-| `POST` | `/patient-progressnotes`         | Same patient lookup format                | Query `dbo.patient_progressnotes` |
-| `POST` | `/patient-progressnotes-freetext`| `lookups`: `FacilityCode|ProgressNoteID`  | Query `dbo.patient_progressnotes_freetext` |
+Interactive API documentation is available at `/docs`; the OpenAPI document is
+at `/openapi.json`. Dev-only endpoints appear there only when
+`ENABLE_DEV_ENDPOINTS=true`.
 
-All seven data endpoints accept a JSON body with a `lookups` array (up to 700
-lookups per request). Each string must contain the endpoint's lookup values,
-separated by `|`, with no empty values:
+### Always-available endpoints
+
+| Method | Path | Request | Description |
+|---|---|---|---|
+| `GET` | `/` | — | Returns the service name and paths of currently enabled endpoints. |
+| `GET` | `/healthz` | — | Liveness check; does not connect to Fabric. |
+| `GET` | `/readyz` | — | Readiness check; authenticates and runs `SELECT 1` against Fabric. |
+| `POST` | `/patient` | Patient lookup body | Returns patient rows with diagnosis arrays and progress notes. |
+| `POST` | `/patient/registered-since` | Registration date body | Returns patient keys whose `RegDate` is on or after the given time. |
+| `POST` | `/patient-bill-info` | Patient lookup body | Returns bill headers with their detail rows. |
+
+#### `GET /`
+
+Returns the application name and active route paths. The dev-only paths are
+included only when dev endpoints are enabled.
+
+#### `GET /healthz` and `GET /readyz`
+
+`/healthz` returns `{"status":"ok"}` when the process is responding.
+`/readyz` returns `{"status":"ready"}` only when the Fabric data connection
+works; authentication, network, or SQL failures return `503`.
+
+#### Patient lookup body
+
+Both `POST /patient` and `POST /patient-bill-info` accept a `lookups` array
+with 1–700 entries. Each entry is
+`FacilityCode|PID|VisitNumber`; the three values must be non-empty.
 
 ```json
 {
@@ -100,41 +118,150 @@ separated by `|`, with no empty values:
 }
 ```
 
-For the ID-based endpoints, use the same format with two values, for example:
+For example, submit this JSON body to `POST /patient`:
 
-```json
+```http
+POST /patient
+Content-Type: application/json
+
 {
-  "lookups": [
-    "FACILITY_CODE|BILL_HEADER_ID",
-    "FACILITY_CODE_2|BILL_HEADER_ID_2"
-  ]
+  "lookups": ["FACILITY_CODE|PATIENT_ID|VISIT_NUMBER"]
 }
 ```
 
-Responses contain all matching records in the generic `rows` array:
+#### `POST /patient`
+
+Looks up rows in `dbo.patient_viz_info`, then retrieves diagnosis data from
+`dbo.patient_diagnosis` and progress notes from `dbo.patient_progressnotes`
+and `dbo.patient_progressnotes_freetext`. The response contains the other
+patient columns along with:
+
+- `PrimaryICD`, `OtherICD`, and `Procedure`: JSON-text columns decoded into
+  JSON arrays.
+- `ProgressNotes`: an array with `ProgressNoteID`, `NoteType`,
+  `ProgressNoteDateTime`, `DoctorName`, and `ProgressNoteDesc`. Each note ID
+  has one matching free-text value; the API returns it as `ProgressNoteDesc`.
+
+The result is returned in a `rows` array. No matches produce an empty array.
 
 ```json
 {
   "rows": [
     {
+      "FacilityCode": "FACILITY_CODE",
       "PID": "PATIENT_ID",
-      "FacilityCode": "FACILITY_CODE"
+      "VisitNumber": "VISIT_NUMBER",
+      "PrimaryICD": [],
+      "OtherICD": [],
+      "Procedure": [],
+      "ProgressNotes": [
+        {
+          "ProgressNoteID": "NOTE_ID",
+          "NoteType": "NOTE_TYPE",
+          "ProgressNoteDateTime": "2026-12-01T10:30:00",
+          "DoctorName": "DOCTOR_NAME",
+          "ProgressNoteDesc": "NOTE_TEXT"
+        }
+      ]
     }
   ]
 }
 ```
 
-### Dev-Only Endpoints (`ENABLE_DEV_ENDPOINTS=true`)
+Malformed diagnosis JSON is reported as a `502` response rather than returned
+as an invalid JSON string.
 
-These routes are **disabled by default** (`ENABLE_DEV_ENDPOINTS=False`), so they
-are not registered in Azure and are excluded from `openapi.json` during CI/CD:
+#### `POST /patient/registered-since`
 
-| Method | Path              | Purpose |
-|--------|-------------------|---------|
-| `GET`  | `/tables`         | List base tables via `INFORMATION_SCHEMA` |
-| `GET`  | `/queries`        | List named queries in `app/queries.py` |
-| `GET`  | `/queries/{name}` | Run a named query (`?param=value`) |
-| `POST` | `/query`          | Run ad-hoc read-only `SELECT`/`WITH` SQL |
+Filters `dbo.patient_viz_info` by `RegDate >= since`. The request uses an
+ISO 8601 datetime and the response contains only `FacilityCode`, `PID`, and
+`VisitNumber` for matching records.
+
+```http
+POST /patient/registered-since
+Content-Type: application/json
+
+{
+  "since": "2026-12-01T00:00:00"
+}
+```
+
+#### `POST /patient-bill-info`
+
+Uses the patient lookup body to find rows in `dbo.patient_billheader`. The
+header's `ID` is returned as `BillHeaderID` and matched to
+`patient_billdetail.BillHeaderID`. Each header contains a `BillDetails` array;
+`FacilityCode` and `BillHeaderID` are used for matching but omitted from each
+nested detail object.
+
+Header fields: `FacilityCode`, `PID`, `VisitNumber`, `BillHeaderID`,
+`BillDateTime`, `BillTotalAmount`, and `IsFinalBill`.
+
+Detail fields: `ItemID`, `ItemCode`, `ItemDesc`, `Quantity`, `ReturnQuantity`,
+`UnitPrice`, `Amount`, `OrderDate`, `OrderedDocRegNum`, and
+`OrderedDoctorName`.
+
+```json
+{
+  "rows": [
+    {
+      "FacilityCode": "FACILITY_CODE",
+      "PID": "PATIENT_ID",
+      "VisitNumber": "VISIT_NUMBER",
+      "BillHeaderID": "BILL_HEADER_ID",
+      "BillDateTime": "2026-12-01T10:00:00",
+      "BillTotalAmount": 125.5,
+      "IsFinalBill": true,
+      "BillDetails": [
+        {
+          "ItemID": "ITEM_ID",
+          "ItemCode": "ITEM_CODE",
+          "ItemDesc": "ITEM_DESCRIPTION",
+          "Quantity": 1,
+          "ReturnQuantity": 0,
+          "UnitPrice": 125.5,
+          "Amount": 125.5,
+          "OrderDate": "2026-12-01T09:30:00",
+          "OrderedDocRegNum": "DOCTOR_ID",
+          "OrderedDoctorName": "DOCTOR_NAME"
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Dev-only endpoints (`ENABLE_DEV_ENDPOINTS=true`)
+
+These routes are disabled by default. Enable them for local development only;
+they are intended for diagnostics and are not registered in the production
+app when `ENABLE_DEV_ENDPOINTS=false`.
+
+| Method | Path | How to use |
+|---|---|---|
+| `GET` | `/tables` | Lists base tables visible through the SQL analytics endpoint. |
+| `GET` | `/queries` | Lists the named queries configured in `app/queries.py`. |
+| `GET` | `/queries/{name}` | Runs a configured named query; request parameters are supplied in the URL. |
+| `POST` | `/query` | Runs one ad-hoc, read-only `SELECT` or `WITH` statement. |
+
+Examples:
+
+- `GET /queries` lists available names and their declared parameters.
+- `GET /queries/table_count` runs the table-count query.
+- `GET /queries/patient_notes_top?limit=25` runs the named query with its
+  required integer `limit`.
+- `POST /query` accepts SQL and positional parameter values in the JSON body:
+
+```json
+{
+  "sql": "SELECT TOP (?) * FROM dbo.patient_progressnotes_freetext",
+  "params": [10]
+}
+```
+
+The ad-hoc endpoint rejects multiple statements and statements not beginning
+with `SELECT` or `WITH`. Bind user values through `?` placeholders; do not
+concatenate them into SQL. Keep dev endpoints disabled in production.
 
 ---
 
