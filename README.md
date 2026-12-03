@@ -304,6 +304,13 @@ connection, and the complete APIM policy, see
 
 ### 3. CI/CD Pipeline (`azure-pipelines.yml`)
 
+The YAML file must first be registered as an Azure DevOps pipeline: choose
+**Pipelines > New pipeline > GitHub > Existing Azure Pipelines YAML file** and
+select `/azure-pipelines.yml` on `main`. The first run deploys the app; after
+the pipeline is created and enabled, pushes to `main` trigger it. See the
+[Azure setup guide](docs/AZURE-SETUP-AND-KT.md) for service-connection
+permissions and the full onboarding steps.
+
 Pushing to `main` triggers **Azure DevOps** to:
 1. Build and push the container image to ACR (`az acr build`) tagged with `$(Build.BuildId)` and `latest`.
 2. Deploy the new container tag to Azure Web App (`az webapp config container set`).

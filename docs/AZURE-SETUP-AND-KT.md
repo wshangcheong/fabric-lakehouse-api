@@ -278,9 +278,24 @@ enable ACR admin credentials or put a registry password in App Settings.
 ---
 
 ### E. CI/CD Pipeline (`azure-pipelines.yml`)
+
+The YAML file alone does not register a pipeline in Azure DevOps. Create the
+pipeline definition once:
+
+1. In Azure DevOps, open **Pipelines > New pipeline**, select **GitHub**, and
+   authorize Azure Pipelines to access this repository if prompted.
+2. Select this repository, choose **Existing Azure Pipelines YAML file**, set
+   the branch to `main`, and select `/azure-pipelines.yml`.
+3. Before selecting **Run**, confirm the Azure resources, YAML variables, and
+   service-connection permissions above are ready. The first run performs the
+   deployment. Authorize the pipeline to use the service connection if
+   prompted.
+4. Confirm the pipeline is enabled and its run succeeds. After registration,
+   pushes to `main` trigger it according to the `trigger` block in the YAML.
+
 The service connection setup is described in [Create the Azure DevOps service connection](#b-create-the-azure-devops-service-connection).
-Pushing to `main` triggers the pipeline using the connection named by
-`azureSubscription` in `azure-pipelines.yml`:
+Pushing to `main` triggers the registered pipeline using the connection named
+by `azureSubscription` in `azure-pipelines.yml`:
 1. **Build & Push (`az acr build`):** Builds the Docker image in `<ACR-NAME>`, tagged with `$(Build.BuildId)` and `latest`.
 2. **Deploy (`az webapp config container set`):** Updates `<WEBAPP-NAME>` to run the new `$(Build.BuildId)` image tag.
 3. **Generate OpenAPI (`uv run`):** Extracts `openapi.json` directly from FastAPI (`app.openapi()`).
