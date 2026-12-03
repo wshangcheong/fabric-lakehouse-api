@@ -296,13 +296,19 @@ Web App **General settings**).*
    - Replaces the consumer `Authorization` header with APIM's Managed Identity token (`authentication-managed-identity`) before forwarding to the Web App.
    - Subscription keys are disabled (`--subscription-required false`).
 
+APIM is the gateway, not the API host: FastAPI runs in the Web App container,
+and the Web App's managed identity queries Fabric. For the repeatable setup
+including ACR permissions, the Azure DevOps workload-identity service
+connection, and the complete APIM policy, see
+[docs/AZURE-SETUP-AND-KT.md](docs/AZURE-SETUP-AND-KT.md).
+
 ### 3. CI/CD Pipeline (`azure-pipelines.yml`)
 
 Pushing to `main` triggers **Azure DevOps** to:
 1. Build and push the container image to ACR (`az acr build`) tagged with `$(Build.BuildId)` and `latest`.
 2. Deploy the new container tag to Azure Web App (`az webapp config container set`).
 3. Generate `openapi.json` via `uv` (`app.openapi()`).
-4. Import `openapi.json` into APIM (`az apim api import --subscription-required false`), automatically syncing new endpoints while preserving APIM policies.
+4. Import `openapi.json` into APIM (`az apim api import --subscription-required false`), syncing the API operations. Configure the inbound APIM policy separately; see the [Azure setup guide](docs/AZURE-SETUP-AND-KT.md).
 
 ### 4. Sharing API Specs with Consumers
 
