@@ -406,7 +406,7 @@ def get_patient_bill_info(
             ("FacilityCode", "FacilityCode"),
             ("PID", "PID"),
             ("VisitNumber", "VisitNumber"),
-            ("ID", "BillHeaderID"),
+            ("BillHeaderID", "BillHeaderID"),
             ("BillDateTime", "BillDateTime"),
             ("BillTotalAmount", "BillTotalAmount"),
             ("IsFinalBill", "IsFinalBill"),
