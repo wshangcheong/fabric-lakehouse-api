@@ -408,6 +408,7 @@ def get_patient_bill_info(
             ("VisitNumber", "VisitNumber"),
             ("BillHeaderID", "BillHeaderID"),
             ("BillDateTime", "BillDateTime"),
+            ("BillNumber", "BillNumber"),
             ("BillTotalAmount", "BillTotalAmount"),
             ("IsFinalBill", "IsFinalBill"),
         ),
