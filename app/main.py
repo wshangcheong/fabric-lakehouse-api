@@ -72,13 +72,16 @@ class LookupBatchRequest(BaseModel):
         )
 
 
-class PatientLookupRequest(LookupBatchRequest):
+class VisitLookupRequest(LookupBatchRequest):
     lookup_part_count: ClassVar[int] = 3
     lookup_format: ClassVar[str] = "FacilityCode, PID, and VisitNumber"
 
-
 class PatientSinceRequest(BaseModel):
     since: datetime
+
+class MRNLookupRequest(LookupBatchRequest):
+    lookup_part_count: ClassVar[int] = 2
+    lookup_format: ClassVar[str] = "FacilityCode, PID"
 
 
 class ItemLookupRequest(LookupBatchRequest):
@@ -271,7 +274,7 @@ def readyz():
 
 @app.post("/patient")
 def get_patient(
-    params: PatientLookupRequest,
+    params: VisitLookupRequest,
     conn: pyodbc.Connection = Depends(get_db),
 ):
     patients = _fetch_lookup_table(
@@ -378,6 +381,20 @@ def get_patient(
 
     return {"rows": patients}
 
+@app.post("/patient-past-reg")
+def get_patient_past_registration(
+    params: MRNLookupRequest,
+    conn: pyodbc.Connection = Depends(get_db),
+):
+    patients = _fetch_lookup_table(
+        "patient_viz_past",
+        params.lookups,
+        ("FacilityCode", "PID"),
+        conn,
+    )["rows"]
+    if not patients:
+        return {"rows": []}
+    return patients
 
 @app.post("/patient/registered-since")
 def get_patients_registered_since(
@@ -394,7 +411,7 @@ def get_patients_registered_since(
 
 @app.post("/patient-bill-info")
 def get_patient_bill_info(
-    params: PatientLookupRequest,
+    params: VisitLookupRequest,
     conn: pyodbc.Connection = Depends(get_db),
 ):
     headers = _fetch_lookup_table(
