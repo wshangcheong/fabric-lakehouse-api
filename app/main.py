@@ -368,7 +368,28 @@ def get_patient(
             }
         )
 
-    array_columns = ("PrimaryICD", "OtherICD", "Procedure", "ProgressNotes")
+    doctor_rows = _fetch_lookup_table(
+        "patient_doctors",
+        params.lookups,
+        lookup_columns,
+        conn,
+    )["rows"]
+
+    doctors_by_patient: dict[tuple[Any, Any, Any], list[str]] = {}
+    for row in doctor_rows:
+        patient_key = (
+            row["FacilityCode"], 
+            row["PID"], 
+            row["VisitNumber"]
+        )
+        names = row.get("DoctorName") or []
+        if isinstance(names, str):
+            names = [names]
+        doctors_by_patient\
+            .setdefault(patient_key, [])\
+            .extend(names)
+
+    array_columns = ("PrimaryICD", "OtherICD", "Procedure", "ProgressNotes", "InvolvedDoctors")
     for patient in patients:
         patient_key = tuple(patient[column] for column in lookup_columns)
         diagnosis = diagnoses_by_patient.get(patient_key, {})
@@ -378,6 +399,7 @@ def get_patient(
         patient["OtherICD"] = diagnosis.get("OtherICD") or []
         patient["Procedure"] = diagnosis.get("Procedure") or []
         patient["ProgressNotes"] = notes_by_patient.get(patient_key, [])
+        patient["InvolvedDoctors"] = doctors_by_patient.get(patient_key, [])
 
     return {"rows": patients}
 
